@@ -1,117 +1,182 @@
 package com.example.to_do_app
 
 import android.os.Bundle
-import android.view.LayoutInflater
-import android.view.View
-import android.view.ViewGroup
-import android.widget.Button
-import android.widget.CheckBox
-import android.widget.EditText
-import android.widget.TextView
-import android.widget.Toast
 import androidx.activity.ComponentActivity
-import androidx.cardview.widget.CardView
-import androidx.core.content.ContextCompat
-import androidx.recyclerview.widget.LinearLayoutManager
-import androidx.recyclerview.widget.RecyclerView
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import com.example.to_do_app.data.TaskRepository
+import com.example.to_do_app.model.TaskItem
+import com.example.to_do_app.model.UserStats
+import com.example.to_do_app.ui.TodoAppScreen
+import com.example.to_do_app.ui.theme.TODOAPPTheme
+import kotlinx.coroutines.launch
 
-/**
- * Simple To-Do app: add tasks with EditText + Add, select multiple tasks with checkboxes,
- * delete all selected tasks with the button above the list.
- */
 class MainActivity : ComponentActivity() {
 
-    /** Task text shown in the list (order matches RecyclerView positions). */
-    private val tasks = mutableListOf<String>()
-
-    /** Positions of tasks that are selected (checked) for bulk delete. */
-    private val selectedPositions = mutableSetOf<Int>()
-
-    private lateinit var recyclerView: RecyclerView
-    private lateinit var adapter: TaskAdapter
+    private lateinit var repository: TaskRepository
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContentView(R.layout.activity_main)
+        enableEdgeToEdge()
+        repository = TaskRepository(applicationContext)
+        val initial = repository.load()
 
-        val editTask = findViewById<EditText>(R.id.editTextTask)
-        val buttonAdd = findViewById<Button>(R.id.buttonAdd)
-        val buttonDelete = findViewById<Button>(R.id.buttonDelete)
-        recyclerView = findViewById(R.id.recyclerViewTasks)
+        setContent {
+            val systemDark = isSystemInDarkTheme()
+            var darkModeOverride by remember { mutableStateOf(initial.darkModeOverride) }
+            val isDark = darkModeOverride ?: systemDark
 
-        adapter = TaskAdapter(tasks = tasks, selectedPositions = selectedPositions)
-        recyclerView.layoutManager = LinearLayoutManager(this)
-        recyclerView.adapter = adapter
-
-        buttonAdd.setOnClickListener {
-            val text = editTask.text.toString().trim()
-            if (text.isEmpty()) {
-                Toast.makeText(this, "Please enter a task", Toast.LENGTH_SHORT).show()
-                return@setOnClickListener
+            val tasks = remember {
+                mutableStateListOf<TaskItem>().apply { addAll(initial.tasks) }
             }
-            tasks.add(text)
-            editTask.text.clear()
-            adapter.notifyItemInserted(tasks.size - 1)
-        }
+            var stats by remember { mutableStateOf(initial.stats) }
+            var confettiKey by remember { mutableIntStateOf(0) }
 
-        buttonDelete.setOnClickListener {
-            if (selectedPositions.isEmpty()) {
-                Toast.makeText(this, "No task selected", Toast.LENGTH_SHORT).show()
-                return@setOnClickListener
+            val snackbarHostState = remember { SnackbarHostState() }
+            val scope = rememberCoroutineScope()
+            val haptic = LocalHapticFeedback.current
+
+            fun persistTasks() {
+                repository.saveTasks(tasks.toList())
             }
-            // Remove from highest index down so remaining indices stay valid.
-            val sorted = selectedPositions.toList().sortedDescending()
-            for (index in sorted) {
-                if (index in tasks.indices) {
-                    tasks.removeAt(index)
+
+            fun persistStats(updated: UserStats) {
+                stats = updated
+                repository.saveStats(updated)
+            }
+
+            fun awardCompletion(task: TaskItem, extraXp: Int = 0, focusMinutesAdded: Int = 0) {
+                val today = TaskRepository.todayStamp()
+                val yesterday = TaskRepository.yesterdayStamp()
+                val newStreak = when (stats.lastCompletedDate) {
+                    today -> stats.currentStreak.coerceAtLeast(1)
+                    yesterday -> stats.currentStreak + 1
+                    else -> 1
                 }
+                persistStats(
+                    stats.copy(
+                        totalXp = stats.totalXp + task.priority.xpReward + extraXp,
+                        currentStreak = newStreak,
+                        lastCompletedDate = today,
+                        totalFocusMinutes = stats.totalFocusMinutes + focusMinutesAdded,
+                        totalTasksCompleted = stats.totalTasksCompleted + 1
+                    )
+                )
             }
-            selectedPositions.clear()
-            adapter.notifyDataSetChanged()
-        }
-    }
 
-    private inner class TaskAdapter(
-        private val tasks: List<String>,
-        private val selectedPositions: MutableSet<Int>
-    ) : RecyclerView.Adapter<TaskAdapter.TaskViewHolder>() {
+            TODOAPPTheme(darkTheme = isDark) {
+                TodoAppScreen(
+                    tasks = tasks,
+                    stats = stats,
+                    isDark = isDark,
+                    confettiKey = confettiKey,
+                    snackbarHostState = snackbarHostState,
+                    onToggleDarkMode = {
+                        val next = !isDark
+                        darkModeOverride = next
+                        repository.saveDarkModeOverride(next)
+                    },
+                    onAddTask = { newTask ->
+                        tasks.add(0, newTask)
+                        persistTasks()
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    },
+                    onUpdateTask = { updated ->
+                        val idx = tasks.indexOfFirst { it.id == updated.id }
+                        if (idx != -1) {
+                            tasks[idx] = updated
+                            persistTasks()
+                        }
+                    },
+                    onToggleComplete = { target ->
+                        val idx = tasks.indexOfFirst { it.id == target.id }
+                        if (idx != -1) {
+                            val nowDone = !target.isCompleted
+                            tasks[idx] = target.copy(
+                                isCompleted = nowDone,
+                                completedAt = if (nowDone) System.currentTimeMillis() else null
+                            )
+                            persistTasks()
+                            haptic.performHapticFeedback(
+                                if (nowDone) HapticFeedbackType.LongPress else HapticFeedbackType.TextHandleMove
+                            )
+                            if (nowDone) {
+                                awardCompletion(target)
+                                confettiKey += 1
+                            }
+                        }
+                    },
+                    onDeleteTasks = { removedList ->
+                        if (removedList.isEmpty()) return@TodoAppScreen
+                        val snapshot = tasks.toList()
+                        val removeIds = removedList.map { it.id }.toSet()
+                        tasks.removeAll { it.id in removeIds }
+                        persistTasks()
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
 
-        private val colorNormal = ContextCompat.getColor(this@MainActivity, R.color.task_card_normal)
-        private val colorSelected = ContextCompat.getColor(this@MainActivity, R.color.task_card_selected)
-
-        inner class TaskViewHolder(itemView: View) : RecyclerView.ViewHolder(itemView) {
-            val card: CardView = itemView.findViewById(R.id.cardTask)
-            val checkBox: CheckBox = itemView.findViewById(R.id.checkBoxSelect)
-            val textTitle: TextView = itemView.findViewById(R.id.textTaskTitle)
-        }
-
-        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): TaskViewHolder {
-            val view = LayoutInflater.from(parent.context)
-                .inflate(R.layout.item_task, parent, false)
-            return TaskViewHolder(view)
-        }
-
-        override fun onBindViewHolder(holder: TaskViewHolder, position: Int) {
-            val taskText = tasks[position]
-            val isSelected = selectedPositions.contains(position)
-
-            holder.textTitle.text = taskText
-            holder.card.setCardBackgroundColor(if (isSelected) colorSelected else colorNormal)
-
-            holder.checkBox.setOnCheckedChangeListener(null)
-            holder.checkBox.isChecked = isSelected
-            holder.checkBox.setOnCheckedChangeListener { _, checked ->
-                val pos = holder.bindingAdapterPosition
-                if (pos == RecyclerView.NO_POSITION) return@setOnCheckedChangeListener
-                if (checked) {
-                    selectedPositions.add(pos)
-                } else {
-                    selectedPositions.remove(pos)
-                }
-                notifyItemChanged(pos)
+                        scope.launch {
+                            snackbarHostState.currentSnackbarData?.dismiss()
+                            val label = if (removedList.size == 1) {
+                                "Deleted \"${removedList.first().title.take(22)}\""
+                            } else {
+                                "Deleted ${removedList.size} tasks"
+                            }
+                            val result = snackbarHostState.showSnackbar(
+                                message = label,
+                                actionLabel = "Undo",
+                                duration = SnackbarDuration.Short
+                            )
+                            if (result == SnackbarResult.ActionPerformed) {
+                                tasks.clear()
+                                tasks.addAll(snapshot)
+                                persistTasks()
+                            }
+                        }
+                    },
+                    onFocusComplete = { target, minutes, markDone ->
+                        val idx = tasks.indexOfFirst { it.id == target.id }
+                        if (idx != -1) {
+                            val updated = target.copy(
+                                focusMinutes = target.focusMinutes + minutes,
+                                isCompleted = if (markDone) true else target.isCompleted,
+                                completedAt = if (markDone) System.currentTimeMillis() else target.completedAt
+                            )
+                            tasks[idx] = updated
+                            persistTasks()
+                        }
+                        if (markDone && !target.isCompleted) {
+                            awardCompletion(target, extraXp = 25, focusMinutesAdded = minutes)
+                        } else {
+                            persistStats(
+                                stats.copy(
+                                    totalXp = stats.totalXp + 25,
+                                    totalFocusMinutes = stats.totalFocusMinutes + minutes
+                                )
+                            )
+                        }
+                        confettiKey += 1
+                        scope.launch {
+                            snackbarHostState.showSnackbar(
+                                message = "Focus complete! +25 XP earned",
+                                duration = SnackbarDuration.Short
+                            )
+                        }
+                    }
+                )
             }
         }
-
-        override fun getItemCount(): Int = tasks.size
     }
 }
